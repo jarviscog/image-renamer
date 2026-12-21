@@ -15,7 +15,10 @@ When exporting and backing up images from an iPhone, image filenames take the fo
 python main.py -f path/to/IMG_1234.heic
 python main.py -d path/to/folder
 python main.py -d path/to/folder --shift 13
+python main.py -d path/to/folder --recursive
 ```
+
+`--recursive` (`-r`) also renames files in every subfolder. Each file stays in its own folder. Hidden folders and Apple Photos libraries (`.photoslibrary`) are skipped, and symlinked folders are not followed.
 
 Supported: jpg, jpeg, png, heic, webp, mp4, mov. The date is taken from the file's metadata, then from a date in its filename (e.g. `IMG_20230101_123045`, `PHOTO-2023-11-07-22-20-46`), then from the file's modified time. The preview shows which one was used for each file.
 

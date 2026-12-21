@@ -40,6 +40,7 @@ class CategorizedMedia:
     files_to_convert: list[str] = field(default_factory=list)
     unsupported_type: list[str] = field(default_factory=list)
     completed: list[str] = field(default_factory=list)
+    skipped_directories: list[str] = field(default_factory=list)
 
 
 # "2023:01:01 12:30:45", "2023-01-01T12:30:45.123+08:00", "2023-01-01T12:30"...
@@ -300,27 +301,49 @@ def rename_file(old_name: str, new_name: str):
     os.rename(old_name, try_name)
 
 
-def get_image_list(dir_path: str) -> CategorizedMedia | None:
+# Folders a recursive scan never goes into: renaming files inside an Apple Photos
+# library would break it, and hidden folders (.git, .Trashes...) aren't photo folders.
+SKIPPED_FOLDER_SUFFIXES = ('.photoslibrary',)
+
+
+def should_skip_folder(name: str) -> bool:
+    return name.startswith('.') or name.lower().endswith(SKIPPED_FOLDER_SUFFIXES)
+
+
+def get_image_list(dir_path: str, recursive: bool = False) -> CategorizedMedia | None:
     if dir_path is None:
         return None
 
-    media = CategorizedMedia(total=os.listdir(dir_path))
+    media = CategorizedMedia()
 
-    # Grab all files and find the status of them
-    for file in media.total:
-        full_path = os.path.join(dir_path, file)
+    # Symlinked folders are not followed, so a link can't cause a loop
+    for root, dirs, files in os.walk(dir_path):
+        dirs.sort()
+        for d in dirs:
+            full_path = os.path.join(root, d)
+            media.total.append(full_path)
+            if recursive and should_skip_folder(d):
+                media.skipped_directories.append(full_path)
+            else:
+                media.directories.append(full_path)
+        if recursive:
+            dirs[:] = [d for d in dirs if not should_skip_folder(d)]
+        else:
+            dirs.clear()
 
-        if os.path.isdir(full_path):
-            media.directories.append(full_path)
-            continue
-        if not is_supported(get_filetype(full_path)):
-            media.unsupported_type.append(full_path)
-            continue
-        if re.match(pattern="[0-9]{8}_[0-9]{6}.*", string=file):  # Pattern: YYYYMMDD_HHMMSS. We don't want to touch these
-            media.completed.append(full_path)
-            continue
+        # Grab all files and find the status of them
+        for file in sorted(files):
+            full_path = os.path.join(root, file)
+            media.total.append(full_path)
 
-        media.files_to_convert.append(full_path)
+            if not is_supported(get_filetype(full_path)):
+                media.unsupported_type.append(full_path)
+                continue
+            if re.match(pattern="[0-9]{8}_[0-9]{6}.*", string=file):  # Pattern: YYYYMMDD_HHMMSS. We don't want to touch these
+                media.completed.append(full_path)
+                continue
+
+            media.files_to_convert.append(full_path)
 
     return media
 
@@ -348,10 +371,16 @@ def main():
                         help='rename every supported file in this folder (subfolders are not included). '
                              'Files already named YYYYMMDD_HHMMSS are skipped, and other file types are '
                              'left alone')
+    parser.add_argument('-r', '--recursive', action='store_true',
+                        help='with --directory, also rename files in every subfolder, all the way down. '
+                             'Files keep their folders. Hidden folders and Apple Photos libraries '
+                             '(.photoslibrary) are skipped')
     parser.add_argument('-s', '--shift', metavar='HOURS', type=float, default=0,
                         help='hours to add to dates read from metadata, to correct a camera clock '
                              'set to the wrong time zone (e.g. --shift 13 or --shift -5.5)')
     args = parser.parse_args()
+    if args.recursive and not args.directory:
+        parser.error('--recursive only works with --directory')
 
     if args.file:
         try:
@@ -375,13 +404,16 @@ def main():
 
     elif args.directory:
         # Index all of the files in the filepath
-        media_lists = get_image_list(args.directory)
+        media_lists = get_image_list(args.directory, args.recursive)
         if not media_lists:
             raise NotImplementedError
 
         # Stats about what was found
         print(f"Total: {len(media_lists.total)}")
-        print(f"Directories: {len(media_lists.directories)}")
+        print(f"Directories: {len(media_lists.directories)}" + (" (searched)" if args.recursive else " (not searched, use --recursive)"))
+        if media_lists.skipped_directories:
+            print(f"Skipped directories: {len(media_lists.skipped_directories)}")
+            pprint(media_lists.skipped_directories)
         print(f"Files to convert: {len(media_lists.files_to_convert)}")
         print(f"Unsupported filetype: {len(media_lists.unsupported_type)}")
         print(f"Already completed files: {len(media_lists.completed)}")
@@ -406,7 +438,8 @@ def main():
         print('Files to rename: ')
         sorted_filenames = sorted(new_filenames, key=lambda x: x[2].value)
         for old_filename, new_filename, timestamp in sorted_filenames:
-            print("{:<40} -> {:<25} {}".format(os.path.basename(old_filename), os.path.basename(new_filename),
+            # Show the path from the chosen folder, so files in subfolders can be told apart
+            print("{:<40} -> {:<25} {}".format(os.path.relpath(old_filename, args.directory), os.path.basename(new_filename),
                                                f"(from {timestamp.source})"))
 
         print('Failed files: ')
