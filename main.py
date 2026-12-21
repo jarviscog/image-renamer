@@ -2,10 +2,11 @@ import os
 import re
 import struct
 import argparse
+import functools
+import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pprint import pprint
-from random import randint
 from PIL import Image
 from pillow_heif import register_heif_opener
 import exifread
@@ -20,6 +21,10 @@ EXIF_IFD = 0x8769
 EXIF_DATETIME_ORIGINAL = 36867
 EXIF_DATETIME_DIGITIZED = 36868
 EXIF_DATETIME = 306
+# Fractions of a second for each of the above (also in the Exif sub-IFD)
+EXIF_SUBSEC = 37520
+EXIF_SUBSEC_ORIGINAL = 37521
+EXIF_SUBSEC_DIGITIZED = 37522
 
 # Where a timestamp came from
 SOURCE_METADATA = 'metadata'
@@ -44,12 +49,19 @@ class CategorizedMedia:
 
 
 # "2023:01:01 12:30:45", "2023-01-01T12:30:45.123+08:00", "2023-01-01T12:30"...
-# Anything after the seconds (fractions, time zone) is ignored: like EXIF, we
-# keep the local wall-clock time the photo was taken at.
-TIMESTAMP_RE = re.compile(r'(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?')
+# The time zone is ignored: like EXIF, we keep the local wall-clock time the
+# photo was taken at. Fractions of a second are kept to order burst photos.
+TIMESTAMP_RE = re.compile(r'(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?')
 
 
-def parse_timestamp(text) -> datetime | None:
+def _microseconds(fraction) -> int:
+    """'123' (as in .123 seconds) -> 123000. Anything that isn't digits -> 0."""
+    digits = str(fraction or '').strip().rstrip('\x00')
+    return int(digits[:6].ljust(6, '0')) if digits.isdigit() else 0
+
+
+def parse_timestamp(text, subsec=None) -> datetime | None:
+    """subsec: an EXIF SubSecTime value, used when the text has no fraction of its own."""
     if text is None:
         return None
     if isinstance(text, bytes):
@@ -59,7 +71,8 @@ def parse_timestamp(text) -> datetime | None:
         return None
     try:
         # Rejects empty values such as "0000:00:00 00:00:00"
-        return datetime(*(int(g or 0) for g in m.groups()))
+        return datetime(*(int(g or 0) for g in m.groups()[:6]),
+                        microsecond=_microseconds(m[7] or subsec))
     except ValueError:
         return None
 
@@ -69,10 +82,10 @@ def timestamp_from_pillow_exif(image: Image.Image) -> datetime | None:
     if not exif:
         return None
     exif_ifd = exif.get_ifd(EXIF_IFD)
-    for value in (exif_ifd.get(EXIF_DATETIME_ORIGINAL),
-                  exif_ifd.get(EXIF_DATETIME_DIGITIZED),
-                  exif.get(EXIF_DATETIME)):
-        timestamp = parse_timestamp(value)
+    for value, subsec in ((exif_ifd.get(EXIF_DATETIME_ORIGINAL), exif_ifd.get(EXIF_SUBSEC_ORIGINAL)),
+                          (exif_ifd.get(EXIF_DATETIME_DIGITIZED), exif_ifd.get(EXIF_SUBSEC_DIGITIZED)),
+                          (exif.get(EXIF_DATETIME), exif_ifd.get(EXIF_SUBSEC))):
+        timestamp = parse_timestamp(value, subsec)
         if timestamp:
             return timestamp
     return None
@@ -287,27 +300,122 @@ def timestamp_to_filename(timestamp: datetime) -> str:
     return timestamp.strftime(FILENAME_FORMAT)
 
 
-def new_path_for(file_path: str, timestamp: datetime) -> str:
-    return os.path.join(os.path.dirname(file_path), timestamp_to_filename(timestamp) + get_filetype(file_path))
+ACTION_RENAME = 'rename'
+ACTION_SKIP = 'skip'
+ACTION_MOVE = 'move'
+ACTION_DELETE = 'delete'
+DUPLICATES_FOLDER = '_duplicates'
 
 
-def rename_file(old_name: str, new_name: str):
-    try_name = new_name
-    (new_name_base, ex) = os.path.splitext(new_name)
-    while os.path.exists(try_name):
-        ri = str(randint(100, 199))
-        try_name = new_name_base + "_" + ri + ex
-    print("Rename: ", old_name, " -> ", try_name)
-    os.rename(old_name, try_name)
+@dataclass
+class PlannedRename:
+    old: str
+    timestamp: MediaTimestamp
+    new: str = ''
+    duplicate_of: str | None = None  # an identical file that has, or will get, the same date name
+    action: str = ACTION_RENAME
+
+
+@functools.cache
+def _file_hash(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, 'rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def same_content(a: str, b: str) -> bool:
+    try:
+        return os.path.getsize(a) == os.path.getsize(b) and _file_hash(a) == _file_hash(b)
+    except OSError:
+        return False
+
+
+def numbered_name(base: str, ext: str, n: int) -> str:
+    """20231113_135055.jpg, then 20231113_135055_1.jpg, 20231113_135055_2.jpg..."""
+    return f"{base}{ext}" if n == 0 else f"{base}_{n}{ext}"
+
+
+def plan_renames(entries: list[tuple[str, MediaTimestamp]]) -> list[PlannedRename]:
+    """Pick every file's final name before anything is renamed, so the preview is exact.
+
+    Files are numbered in the order they were taken (fractions of a second included),
+    so burst photos get _1, _2... in order. When two files have the same time, the one
+    with the shorter name comes first: IMG_1.JPG is the original, IMG_1 copy.JPG the copy.
+    """
+    plans = [PlannedRename(old, timestamp) for old, timestamp in
+             sorted(entries, key=lambda e: (e[1].value, len(os.path.basename(e[0])), e[0]))]
+
+    # For each folder: lowercased file name -> the file that has it now, or will get it.
+    # Lowercased because macOS and Windows treat IMG.JPG and img.jpg as the same name.
+    names_by_folder: dict[str, dict[str, str]] = {}
+
+    for plan in plans:
+        folder = os.path.dirname(plan.old)
+        if folder not in names_by_folder:
+            names_by_folder[folder] = {n.lower(): os.path.join(folder, n) for n in os.listdir(folder or '.')}
+        taken = names_by_folder[folder]
+
+        base = timestamp_to_filename(plan.timestamp.value)
+        ext = get_filetype(plan.old)
+        n = 0
+        while True:
+            name = numbered_name(base, ext, n)
+            holder = taken.get(name.lower())
+            if holder is None or holder == plan.old:
+                break
+            if plan.duplicate_of is None and same_content(holder, plan.old):
+                plan.duplicate_of = holder
+            n += 1
+        plan.new = os.path.join(folder, name)
+        taken[name.lower()] = plan.old
+
+    return plans
+
+
+def free_path(folder: str, file_name: str) -> str:
+    base, ext = os.path.splitext(file_name)
+    n = 0
+    while os.path.exists(path := os.path.join(folder, numbered_name(base, ext, n))):
+        n += 1
+    return path
+
+
+def apply_plan(plan: PlannedRename, root: str):
+    old = os.path.relpath(plan.old, root)
+    try:
+        if plan.action == ACTION_RENAME:
+            if plan.new == plan.old:
+                return
+            # Never overwrite: only possible if the folder changed since the preview
+            if os.path.exists(plan.new):
+                print(f"Not renamed: {old}, because {os.path.relpath(plan.new, root)} now exists")
+                return
+            os.rename(plan.old, plan.new)
+            print(f"Renamed: {old} -> {os.path.relpath(plan.new, root)}")
+        elif plan.action == ACTION_MOVE:
+            folder = os.path.join(os.path.dirname(plan.old), DUPLICATES_FOLDER)
+            os.makedirs(folder, exist_ok=True)
+            target = free_path(folder, os.path.basename(plan.old))
+            os.rename(plan.old, target)
+            print(f"Moved duplicate: {old} -> {os.path.relpath(target, root)}")
+        elif plan.action == ACTION_DELETE:
+            os.remove(plan.old)
+            print(f"Deleted duplicate: {old}")
+    except OSError as e:
+        print(f"Failed: {old}: {e}")
 
 
 # Folders a recursive scan never goes into: renaming files inside an Apple Photos
-# library would break it, and hidden folders (.git, .Trashes...) aren't photo folders.
+# library would break it, hidden folders (.git, .Trashes...) aren't photo folders,
+# and _duplicates holds duplicates this tool moved aside.
 SKIPPED_FOLDER_SUFFIXES = ('.photoslibrary',)
 
 
 def should_skip_folder(name: str) -> bool:
-    return name.startswith('.') or name.lower().endswith(SKIPPED_FOLDER_SUFFIXES)
+    return (name.startswith('.') or name.lower().endswith(SKIPPED_FOLDER_SUFFIXES)
+            or name == DUPLICATES_FOLDER)
 
 
 def get_image_list(dir_path: str, recursive: bool = False) -> CategorizedMedia | None:
@@ -356,12 +464,116 @@ MTIME_WARNING = ("Warning: no date found in the metadata or filename, so the fil
                  "That is often when the file was copied, not when it was taken.")
 
 
+def ask(prompt: str, choices: str, default: str) -> str:
+    """Ask until one of the single-letter choices is given. Enter (or no input at all) picks the default."""
+    while True:
+        try:
+            answer = input(prompt).strip().lower() or default
+        except EOFError:
+            print()
+            return default
+        if answer in choices:
+            return answer
+        print(f"Please answer one of: {', '.join(choices)}")
+
+
+DUPLICATE_CHOICES = {
+    's': (ACTION_SKIP, 'skip: leave them as they are, with their current names'),
+    'k': (ACTION_RENAME, 'keep: rename them too, numbered like any other clash (_1, _2...)'),
+    'm': (ACTION_MOVE, f'move them into a "{DUPLICATES_FOLDER}" folder next to them'),
+    'd': (ACTION_DELETE, 'delete them permanently'),
+}
+
+
+def ask_about_duplicates(duplicates: list[PlannedRename], root: str):
+    print(f"Found {len(duplicates)} exact duplicate(s): same content as a file that has, or will get, the same name.")
+    for plan in duplicates:
+        print(f"  {os.path.relpath(plan.old, root)}  is identical to  {os.path.relpath(plan.duplicate_of, root)}")
+    print("What should happen to the duplicates?")
+    for letter, (_, text) in DUPLICATE_CHOICES.items():
+        print(f"  [{letter}] {text}")
+    print("  [e] decide for each file")
+    choice = ask("Choice [s/k/m/d/e] (default s): ", 'skmde', 's')
+
+    for plan in duplicates:
+        if choice == 'e':
+            letter = ask(f"{os.path.relpath(plan.old, root)}: [s]kip, [k]eep, [m]ove or [d]elete? (default s): ",
+                         'skmd', 's')
+        else:
+            letter = choice
+        plan.action = DUPLICATE_CHOICES[letter][0]
+
+
+def review_and_rename(entries: list[tuple[str, MediaTimestamp]], root: str):
+    """Work out the new names, settle duplicates, show the preview, and rename after a yes."""
+    if not entries:
+        print("No files to convert")
+        return
+
+    plans = plan_renames(entries)
+    duplicates = [p for p in plans if p.duplicate_of]
+    if duplicates:
+        ask_about_duplicates(duplicates, root)
+        print('')
+        # Skipped, moved and deleted duplicates free up their names, so number the rest again
+        set_aside = [p for p in plans if p.action != ACTION_RENAME]
+        kept = {p.old for p in plans if p.action == ACTION_RENAME}
+        plans = plan_renames([e for e in entries if e[0] in kept]) + set_aside
+
+    renames = [p for p in plans if p.action == ACTION_RENAME]
+    unchanged = [p for p in renames if p.new == p.old]
+    renames = [p for p in renames if p.new != p.old]
+
+    print('Files to rename: ')
+    for plan in renames:
+        # Show the path from the chosen folder, so files in subfolders can be told apart
+        note = f"(from {plan.timestamp.source}" + (
+            f", copy of {os.path.relpath(plan.duplicate_of, root)})" if plan.duplicate_of else ")")
+        print("{:<40} -> {:<25} {}".format(os.path.relpath(plan.old, root), os.path.basename(plan.new), note))
+    if not renames:
+        print("  (none)")
+    for plan in unchanged:
+        print(f"Already named correctly: {os.path.relpath(plan.old, root)}")
+
+    set_aside = [p for p in plans if p.action != ACTION_RENAME]
+    if set_aside:
+        print('Duplicates: ')
+        for plan in set_aside:
+            what = {ACTION_SKIP: 'left as it is',
+                    ACTION_MOVE: f'moved to {DUPLICATES_FOLDER}/',
+                    ACTION_DELETE: 'DELETED permanently'}[plan.action]
+            print(f"  {os.path.relpath(plan.old, root):<40} {what}")
+    print('')
+
+    from_mtime = [p for p in renames if p.timestamp.source == SOURCE_MTIME]
+    if from_mtime:
+        print(f"{len(from_mtime)} file(s) used the modified time. " + MTIME_WARNING.split('. ', 1)[1])
+        print('')
+
+    if len(renames) > 1:
+        oldest_timestamp = renames[0].timestamp.value
+        newest_timestamp = renames[-1].timestamp.value
+        print(f"Time range of files: {oldest_timestamp.strftime('%a %d %b %Y, %I:%M%p')} -> {newest_timestamp.strftime('%a %d %b %Y, %I:%M%p')}")
+
+    changes = renames + [p for p in set_aside if p.action != ACTION_SKIP]
+    if not changes:
+        print("Nothing to change")
+        return
+    deleting = sum(p.action == ACTION_DELETE for p in changes)
+    question = "Would you like to rename the files" + (f" and delete {deleting} duplicate(s)" if deleting else "")
+    if ask(question + "? (y/n) ", 'yn', 'n') == 'y':
+        for plan in changes:
+            apply_plan(plan, root)
+
+
 def main():
 
     parser = argparse.ArgumentParser(
         description='Rename photos and videos to YYYYMMDD_HHMMSS.ext using the date they were taken. '
                     'The date comes from the file\'s metadata, then a date in its filename, then its '
-                    'modified time. You are shown a preview and asked before anything is renamed.',
+                    'modified time. You are shown a preview and asked before anything is renamed. '
+                    'Names that are already taken get _1, _2... in the order the photos were taken, and '
+                    'you are asked what to do with files that are exact duplicates.',
         epilog='Supported types: ' + ', '.join(TIMESTAMP_FUNCTIONS) + '. '
                'Examples: %(prog)s -f IMG_1234.heic | %(prog)s -d ~/Pictures/export --shift 13')
     parser.add_argument('-f', '--file', metavar='PATH', type=str,
@@ -394,13 +606,7 @@ def main():
         print(f"Datetime is: {describe(timestamp)}")
         if timestamp.source == SOURCE_MTIME:
             print(MTIME_WARNING)
-        new_path = new_path_for(args.file, timestamp.value)
-        print("{:<20} -> {:<20}".format(os.path.basename(args.file), os.path.basename(new_path)))
-        ans = input("Would you like to rename the file? (y/n)")
-        if ans == "y":
-            rename_file(args.file, new_path)
-        else:
-            return
+        review_and_rename([(args.file, timestamp)], os.path.dirname(args.file) or '.')
 
     elif args.directory:
         # Index all of the files in the filepath
@@ -421,7 +627,7 @@ def main():
             print(f"Shifting dates from metadata by {args.shift:+g} hours")
 
         error = []
-        new_filenames: list[tuple[str, str, MediaTimestamp]] = []
+        entries: list[tuple[str, MediaTimestamp]] = []
 
         print("")
         for file in media_lists.files_to_convert:
@@ -433,14 +639,7 @@ def main():
             if timestamp is None:
                 error.append(file)
                 continue
-            new_filenames.append((file, new_path_for(file, timestamp.value), timestamp))
-
-        print('Files to rename: ')
-        sorted_filenames = sorted(new_filenames, key=lambda x: x[2].value)
-        for old_filename, new_filename, timestamp in sorted_filenames:
-            # Show the path from the chosen folder, so files in subfolders can be told apart
-            print("{:<40} -> {:<25} {}".format(os.path.relpath(old_filename, args.directory), os.path.basename(new_filename),
-                                               f"(from {timestamp.source})"))
+            entries.append((file, timestamp))
 
         print('Failed files: ')
         pprint(error)
@@ -449,25 +648,7 @@ def main():
         pprint(media_lists.unsupported_type)
         print('')
 
-        if len(sorted_filenames) == 0:
-            print("No files to convert")
-            return
-
-        from_mtime = [old for old, _, timestamp in sorted_filenames if timestamp.source == SOURCE_MTIME]
-        if from_mtime:
-            print(f"{len(from_mtime)} file(s) used the modified time. " + MTIME_WARNING.split('. ', 1)[1])
-            print('')
-
-        oldest_timestamp = sorted_filenames[0][2].value
-        newest_timestamp = sorted_filenames[-1][2].value
-        print(f"Time range of files: {oldest_timestamp.strftime('%a %d %b %Y, %I:%M%p')} -> {newest_timestamp.strftime('%a %d %b %Y, %I:%M%p')}")
-
-        ans = input("Would you like to rename the files? (y/n)")
-        if ans == "y":
-            for (old_filename, new_filename, _) in sorted_filenames:
-                rename_file(old_filename, new_filename)
-        else:
-            return
+        review_and_rename(entries, args.directory)
 
     else:
         parser.print_help()

@@ -18,7 +18,15 @@ python main.py -d path/to/folder --shift 13
 python main.py -d path/to/folder --recursive
 ```
 
-`--recursive` (`-r`) also renames files in every subfolder. Each file stays in its own folder. Hidden folders and Apple Photos libraries (`.photoslibrary`) are skipped, and symlinked folders are not followed.
+`--recursive` (`-r`) also renames files in every subfolder. Each file stays in its own folder. Hidden folders, Apple Photos libraries (`.photoslibrary`) and `_duplicates` folders are skipped, and symlinked folders are not followed.
+
+## Name clashes and duplicates
+
+Every new name is worked out before the preview, so the preview shows exactly what will happen. Nothing is ever overwritten.
+
+- When a name is already taken, the next number is added: `20231113_135055.jpg`, `20231113_135055_1.jpg`, `20231113_135055_2.jpg`...
+- Photos taken in the same second (bursts) are numbered in the order they were taken, using the fractions of a second stored in their EXIF.
+- If a file is byte-for-byte identical to a file that has, or will get, the same name, it's a duplicate. You're asked what to do with duplicates: leave them as they are, rename them too (numbered), move them into a `_duplicates` folder next to them, delete them, or decide for each file. When two copies have the same date, the one with the shorter name is treated as the original (`IMG_1.JPG` over `IMG_1 copy.JPG`).
 
 Supported: jpg, jpeg, png, heic, webp, mp4, mov. The date is taken from the file's metadata, then from a date in its filename (e.g. `IMG_20230101_123045`, `PHOTO-2023-11-07-22-20-46`), then from the file's modified time. The preview shows which one was used for each file.
 
