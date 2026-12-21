@@ -28,7 +28,7 @@ Every new name is worked out before the preview, so the preview shows exactly wh
 - Photos taken in the same second (bursts) are numbered in the order they were taken, using the fractions of a second stored in their EXIF.
 - If a file is byte-for-byte identical to a file that has, or will get, the same name, it's a duplicate. You're asked what to do with duplicates: leave them as they are, rename them too (numbered), move them into a `_duplicates` folder next to them, delete them, or decide for each file. When two copies have the same date, the one with the shorter name is treated as the original (`IMG_1.JPG` over `IMG_1 copy.JPG`).
 
-Supported: jpg, jpeg, png, heic, webp, mp4, mov. The date is taken from the file's metadata, then from a date in its filename (e.g. `IMG_20230101_123045`, `PHOTO-2023-11-07-22-20-46`), then from the file's modified time. The preview shows which one was used for each file.
+Supported: jpg, jpeg, png, heic, webp, dng (raw), mp4, mov. The date is taken from the file's metadata, then from a date in its filename (e.g. `IMG_20230101_123045`, `PHOTO-2023-11-07-22-20-46`), then from the file's modified time. The preview shows which one was used for each file.
 
 ## Time zones
 

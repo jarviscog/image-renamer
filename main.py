@@ -149,18 +149,35 @@ def get_png_timestamp(file_path: str) -> MediaTimestamp:
     return fallback_timestamp(file_path)
 
 
+def timestamp_from_exifread(file_path: str) -> datetime | None:
+    with open(file_path, 'rb') as f:
+        tags = exifread.process_file(f, details=False)
+    for tag, subsec_tag in (('EXIF DateTimeOriginal', 'EXIF SubSecTimeOriginal'),
+                            ('EXIF DateTimeDigitized', 'EXIF SubSecTimeDigitized'),
+                            ('Image DateTime', 'EXIF SubSecTime')):
+        timestamp = parse_timestamp(tags.get(tag) and str(tags[tag]),
+                                    tags.get(subsec_tag) and str(tags[subsec_tag]))
+        if timestamp:
+            return timestamp
+    return None
+
+
 def get_webp_timestamp(file_path: str) -> MediaTimestamp:
     # Pillow reads the EXIF chunk of most WebP files; exifread is the fallback
     with Image.open(file_path) as image:
         timestamp = timestamp_from_pillow_exif(image)
+    if not timestamp:
+        timestamp = timestamp_from_exifread(file_path)
     if timestamp:
         return MediaTimestamp(timestamp, SOURCE_METADATA)
-    with open(file_path, 'rb') as f:
-        tags = exifread.process_file(f, details=False)
-    for tag in ('EXIF DateTimeOriginal', 'EXIF DateTimeDigitized', 'Image DateTime'):
-        timestamp = parse_timestamp(tags.get(tag))
-        if timestamp:
-            return MediaTimestamp(timestamp, SOURCE_METADATA)
+    return fallback_timestamp(file_path)
+
+
+def get_dng_timestamp(file_path: str) -> MediaTimestamp:
+    # DNG (raw) files are TIFF-based, but Pillow can't open them, so exifread reads the EXIF
+    timestamp = timestamp_from_exifread(file_path)
+    if timestamp:
+        return MediaTimestamp(timestamp, SOURCE_METADATA)
     return fallback_timestamp(file_path)
 
 
@@ -271,6 +288,7 @@ TIMESTAMP_FUNCTIONS = {
         '.heic': get_image_timestamp,
         '.png': get_png_timestamp,
         '.webp': get_webp_timestamp,
+        '.dng': get_dng_timestamp,
         '.mp4': get_video_timestamp,
         '.mov': get_video_timestamp,
         }
