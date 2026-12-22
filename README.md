@@ -30,6 +30,23 @@ Every new name is worked out before the preview, so the preview shows exactly wh
 
 Supported: jpg, jpeg, png, heic, webp, dng (raw), mp4, mov. The date is taken from the file's metadata, then from a date in its filename (e.g. `IMG_20230101_123045`, `PHOTO-2023-11-07-22-20-46`), then from the file's modified time. The preview shows which one was used for each file.
 
+## Finding duplicate images
+
+`find_duplicates.py` lists images that are exact copies of each other, even when their names are different. It only reports them: nothing is moved, renamed or deleted. It needs no extra packages.
+
+```
+python find_duplicates.py -d path/to/folder
+python find_duplicates.py -d path/to/folder --recursive
+```
+
+- Files are compared byte for byte (SHA-256). An image that was resized, re-saved or converted to another format is not a duplicate.
+- Only files that share a size are hashed, so big folders are quick to scan.
+- `--recursive` (`-r`) also finds copies across subfolders. It skips the same folders as the renamer (hidden folders, `.photoslibrary`, `_duplicates`).
+- In each set, the copy listed first is the likely original: the one with the oldest modified time, then the shortest name.
+- Hard links and symlinks are not counted as copies, because they point at the same file.
+
+Image types: jpg, jpeg, png, heic, heif, webp, dng, gif, bmp, tif, tiff.
+
 ## Time zones
 
 Timezones are really funny. I have used this tool to convert images from my DSLR while in Hong Kong, and the time in the metadata followed Canada.
