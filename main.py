@@ -31,6 +31,13 @@ SOURCE_METADATA = 'metadata'
 SOURCE_FILENAME = 'filename'
 SOURCE_MTIME = 'modified time'
 
+# Files the system creates by itself. They are never listed, counted or renamed.
+# Upper and lower case are treated the same.
+IGNORED_FILES = [
+    'Thumbs.db',
+    '.DS_Store',
+]
+
 
 @dataclass
 class MediaTimestamp:
@@ -649,6 +656,10 @@ def is_companion_file(file_path: str) -> bool:
     return os.path.basename(file_path).startswith('._')
 
 
+def is_ignored_file(file_path: str) -> bool:
+    return os.path.basename(file_path).lower() in {name.lower() for name in IGNORED_FILES}
+
+
 def get_image_list(dir_path: str, recursive: bool = False) -> CategorizedMedia | None:
     if dir_path is None:
         return None
@@ -672,6 +683,8 @@ def get_image_list(dir_path: str, recursive: bool = False) -> CategorizedMedia |
 
         # Grab all files and find the status of them
         for file in sorted(files):
+            if is_ignored_file(file):
+                continue
             full_path = os.path.join(root, file)
             media.total.append(full_path)
 
@@ -839,6 +852,9 @@ def main():
         parser.error('--recursive only works with --directory')
 
     if args.file:
+        if is_ignored_file(args.file):
+            print(f"Not a photo or video, but a system file: {args.file}")
+            return
         if is_companion_file(args.file):
             print(f"Not a photo or video, but a macOS companion file: {args.file}")
             return
