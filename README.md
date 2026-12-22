@@ -27,7 +27,10 @@ iPhones export a Live Photo as a photo and a short video (`IMG_1234.HEIC` + `IMG
 - Two files are treated as a Live Photo when they have the same name, are in the same folder, and contain the same Apple content ID. This is the ID [Immich](https://immich.app) uses to link them, and renaming doesn't change it.
 - A photo and video that share a name but not an ID are unrelated, so they get their own dates and never end up with the same name.
 - Wait until an export has finished copying before renaming it. Otherwise a photo can be renamed before its video arrives.
-- `.AAE` files (iPhone edit instructions) are not renamed.
+
+## iPhone edit files (.aae)
+
+An `.AAE` file lists the edits made to a photo or video. It is renamed, moved or deleted together with its photo: `IMG_1234.AAE` becomes `20240101_104001.aae`, and `IMG_O1234.AAE` becomes `20240101_104001_O.aae`. If no photo matches, or several unrelated files share its name, the edit file is left as it is and listed.
 
 ## Name clashes and duplicates
 
@@ -37,7 +40,7 @@ Every new name is worked out before the preview, so the preview shows exactly wh
 - Photos taken in the same second (bursts) are numbered in the order they were taken, using the fractions of a second stored in their EXIF.
 - If a file is byte-for-byte identical to a file that has, or will get, the same name, it's a duplicate. You're asked what to do with duplicates: leave them as they are, rename them too (numbered), move them into a `_duplicates` folder next to them, delete them, or decide for each file. When two copies have the same date, the one with the shorter name is treated as the original (`IMG_1.JPG` over `IMG_1 copy.JPG`).
 
-Supported: jpg, jpeg, png, heic, webp, dng (raw), mp4, mov. The date is taken from the file's metadata, then from a date in its filename (e.g. `IMG_20230101_123045`, `PHOTO-2023-11-07-22-20-46`), then from the file's modified time. The preview shows which one was used for each file.
+Supported: jpg, jpeg, png, heic, heif, avif, webp, dng (raw), mp4, mov. The date is taken from the file's metadata, then from a date in its filename (e.g. `IMG_20230101_123045`, `PHOTO-2023-11-07-22-20-46`), then from the file's modified time. The preview shows which one was used for each file.
 
 ## Finding duplicate images
 
