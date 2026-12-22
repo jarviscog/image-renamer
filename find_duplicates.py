@@ -101,19 +101,25 @@ def quick_hash(path: str, size: int) -> str:
 
 
 class Progress:
-    """A "Comparing 12/345..." line, only when someone is watching the terminal."""
-    def __init__(self, label: str, total: int):
+    """A "Comparing 12/345..." line, only when someone is watching the terminal.
+    Without a total it only counts: "Finding files 12..."."""
+    def __init__(self, label: str, total: int | None = None):
         self.label, self.total, self.done = label, total, 0
-        self.shown = total > 0 and sys.stderr.isatty()
+        self.shown = total != 0 and sys.stderr.isatty()
 
-    def step(self):
-        self.done += 1
+    def step(self, count: int = 1):
+        self.done += count
         if self.shown:
-            print(f"\r{self.label} {self.done}/{self.total}...", end='', file=sys.stderr, flush=True)
+            of_total = '' if self.total is None else f"/{self.total}"
+            print(f"\r{self.label} {self.done}{of_total}...", end='', file=sys.stderr, flush=True)
+
+    def clear(self):
+        """Remove the line, so something else can be printed. The next step shows it again."""
+        if self.shown:
+            print('\r' + ' ' * 60 + '\r', end='', file=sys.stderr, flush=True)
 
     def finish(self):
-        if self.shown:
-            print('\r' + ' ' * 60 + '\r', end='', file=sys.stderr)
+        self.clear()
 
 
 def group_by(groups: list[list[str]], key, label: str, errors: list[str]) -> list[list[str]]:

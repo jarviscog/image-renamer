@@ -10,6 +10,7 @@ from pprint import pprint
 from PIL import Image
 from pillow_heif import register_heif_opener
 import exifread
+from find_duplicates import Progress
 
 register_heif_opener()
 
@@ -393,7 +394,9 @@ def find_live_photos(files: list[str]) -> tuple[dict[str, str], list[str]]:
 
     pairs: dict[str, str] = {}
     unchecked: list[str] = []
+    progress = Progress('Checking for Live Photos', len(files))
     for group in same_name.values():
+        progress.step(len(group))
         videos = [f for f in group if is_video(f)]
         photos = [f for f in group if not is_video(f)]
         if not videos or not photos:
@@ -406,10 +409,12 @@ def find_live_photos(files: list[str]) -> tuple[dict[str, str], list[str]]:
                 if match:
                     pairs[match] = video
         except Exception as e:
+            progress.clear()
             print(f"Could not check for a Live Photo: {', '.join(group)}: {e}")
             for photo in photos:
                 pairs.pop(photo, None)
             unchecked += group
+    progress.finish()
     return pairs, unchecked
 
 
@@ -546,7 +551,9 @@ def plan_renames(entries: list[tuple[str, MediaTimestamp]],
         elif ext == EDIT_FILE_TYPE:
             reserved[folder].add(stem)
 
+    progress = Progress('Choosing names', len(plans))
     for plan in plans:
+        progress.step()
         folder = os.path.dirname(plan.old)
         if folder not in names_by_folder:
             names = os.listdir(folder or '.')
@@ -586,6 +593,7 @@ def plan_renames(entries: list[tuple[str, MediaTimestamp]],
             taken[name.lower()] = file
             add_stem(folder, name)
 
+    progress.finish()
     return plans
 
 
@@ -665,6 +673,7 @@ def get_image_list(dir_path: str, recursive: bool = False) -> CategorizedMedia |
         return None
 
     media = CategorizedMedia()
+    progress = Progress('Finding files')
 
     # Symlinked folders are not followed, so a link can't cause a loop
     for root, dirs, files in os.walk(dir_path):
@@ -687,6 +696,7 @@ def get_image_list(dir_path: str, recursive: bool = False) -> CategorizedMedia |
                 continue
             full_path = os.path.join(root, file)
             media.total.append(full_path)
+            progress.step()
 
             if is_companion_file(file):
                 media.companion_files.append(full_path)
@@ -700,6 +710,7 @@ def get_image_list(dir_path: str, recursive: bool = False) -> CategorizedMedia |
 
             (media.edit_files if is_edit_file(file) else media.files_to_convert).append(full_path)
 
+    progress.finish()
     return media
 
 
@@ -818,8 +829,13 @@ def review_and_rename(entries: list[tuple[str, MediaTimestamp]], attached: dict[
     deleting = sum(p.action == ACTION_DELETE for p in changes)
     question = "Would you like to rename the files" + (f" and delete {deleting} duplicate(s)" if deleting else "")
     if ask(question + "? (y/n) ", 'yn', 'n') == 'y':
+        # Each file gets its own line, with the progress kept below the last one
+        progress = Progress('Renaming', len(changes))
         for plan in changes:
+            progress.clear()
             apply_plan(plan, root)
+            progress.step()
+        progress.finish()
 
 
 def main():
@@ -924,18 +940,22 @@ def main():
         print("")
         timestamps: dict[str, MediaTimestamp] = {}
         unchecked = set(error)
+        progress = Progress('Reading dates', len(media_lists.files_to_convert))
         for file in media_lists.files_to_convert:
+            progress.step()
             if file in unchecked:
                 continue
             try:
                 timestamp = get_timestamp_of_media(file, args.shift)
             except Exception as e:
+                progress.clear()
                 print(f"Could not read {file}: {e}")
                 timestamp = None
             if timestamp is None:
                 error.append(file)
                 continue
             timestamps[file] = timestamp
+        progress.finish()
 
         entries: list[tuple[str, MediaTimestamp]] = []
         for file, timestamp in timestamps.items():
