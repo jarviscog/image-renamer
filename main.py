@@ -46,6 +46,7 @@ class CategorizedMedia:
     unsupported_type: list[str] = field(default_factory=list)
     completed: list[str] = field(default_factory=list)
     skipped_directories: list[str] = field(default_factory=list)
+    companion_files: list[str] = field(default_factory=list)
 
 
 # "2023:01:01 12:30:45", "2023-01-01T12:30:45.123+08:00", "2023-01-01T12:30"...
@@ -185,6 +186,7 @@ def get_dng_timestamp(file_path: str) -> MediaTimestamp:
 
 QUICKTIME_EPOCH = datetime(1904, 1, 1)
 APPLE_CREATION_DATE_KEY = b'com.apple.quicktime.creationdate'
+APPLE_CONTENT_ID_KEY = b'com.apple.quicktime.content.identifier'
 
 
 def _iter_atoms(f, start: int, end: int):
@@ -215,8 +217,8 @@ def _find_atom(f, start: int, end: int, kind: bytes) -> tuple[int, int] | None:
     return None
 
 
-def _apple_creation_date(f, meta_start: int, meta_end: int) -> datetime | None:
-    """com.apple.quicktime.creationdate: local time the video was recorded (iPhone)."""
+def _apple_metadata(f, meta_start: int, meta_end: int, wanted_key: bytes) -> bytes | None:
+    """The value stored under one of Apple's com.apple.quicktime.* keys."""
     # A QuickTime 'meta' atom has no version/flags, an ISO one has 4 bytes of them
     f.seek(meta_start)
     if f.read(8)[4:8] != b'hdlr':
@@ -234,7 +236,7 @@ def _apple_creation_date(f, meta_start: int, meta_end: int) -> datetime | None:
         key_size, _namespace = struct.unpack('>I4s', f.read(8))
         if key_size < 8:
             return None
-        if f.read(key_size - 8) == APPLE_CREATION_DATE_KEY:
+        if f.read(key_size - 8) == wanted_key:
             key_index = i
             break
     if key_index is None:
@@ -246,8 +248,13 @@ def _apple_creation_date(f, meta_start: int, meta_end: int) -> datetime | None:
         data = _find_atom(f, item_start, item_end, b'data')
         if data:
             f.seek(data[0] + 8)  # skip type and locale
-            return parse_timestamp(f.read(data[1] - data[0] - 8))
+            return f.read(data[1] - data[0] - 8)
     return None
+
+
+def _apple_creation_date(f, meta_start: int, meta_end: int) -> datetime | None:
+    """com.apple.quicktime.creationdate: local time the video was recorded (iPhone)."""
+    return parse_timestamp(_apple_metadata(f, meta_start, meta_end, APPLE_CREATION_DATE_KEY))
 
 
 def _mvhd_creation_date(f, mvhd_start: int) -> datetime | None:
@@ -318,6 +325,93 @@ def timestamp_to_filename(timestamp: datetime) -> str:
     return timestamp.strftime(FILENAME_FORMAT)
 
 
+# --- Live Photos --------------------------------------------------------------
+#
+# A Live Photo is exported as a photo and a short video with the same file name, and
+# Apple stores the same content ID inside both. The ID is what proves they belong
+# together: iPhones reuse numbers, so IMG_0960.HEIC and IMG_0960.MOV can be unrelated.
+
+VIDEO_TYPES = ('.mp4', '.mov')
+EXIF_MAKER_NOTE = 37500
+APPLE_MAKER_NOTE_HEADER = b'Apple iOS\x00'
+APPLE_CONTENT_ID_TAG = 17
+
+
+def is_video(file_path: str) -> bool:
+    return get_filetype(file_path) in VIDEO_TYPES
+
+
+def _clean_id(value: bytes | None) -> str | None:
+    return (value or b'').rstrip(b'\x00').decode('ascii', errors='ignore').strip() or None
+
+
+def photo_content_id(file_path: str) -> str | None:
+    if get_filetype(file_path) not in ('.heic', '.jpg', '.jpeg'):
+        return None
+    with Image.open(file_path) as image:
+        note = image.getexif().get_ifd(EXIF_IFD).get(EXIF_MAKER_NOTE)
+    if not isinstance(note, bytes) or not note.startswith(APPLE_MAKER_NOTE_HEADER):
+        return None
+    # After a 14 byte header: a tag count, then 12 bytes per tag
+    order = '>' if note[12:14] == b'MM' else '<'
+    try:
+        (count,) = struct.unpack_from(order + 'H', note, 14)
+        for i in range(count):
+            tag, _type, size, offset = struct.unpack_from(order + 'HHII', note, 16 + 12 * i)
+            if tag == APPLE_CONTENT_ID_TAG:
+                return _clean_id(note[offset:offset + size])
+    except struct.error:
+        pass
+    return None
+
+
+def video_content_id(file_path: str) -> str | None:
+    with open(file_path, 'rb') as f:
+        moov = _find_atom(f, 0, os.path.getsize(file_path), b'moov')
+        meta = _find_atom(f, *moov, b'meta') if moov else None
+        return _clean_id(_apple_metadata(f, *meta, APPLE_CONTENT_ID_KEY)) if meta else None
+
+
+def find_live_photos(files: list[str]) -> tuple[dict[str, str], list[str]]:
+    """Returns {photo: its video}, and files that may be a pair but couldn't be checked.
+
+    The second list must not be renamed: doing so could separate a Live Photo.
+    """
+    same_name: dict[str, list[str]] = {}
+    for file in files:
+        same_name.setdefault(os.path.splitext(file)[0].lower(), []).append(file)
+
+    pairs: dict[str, str] = {}
+    unchecked: list[str] = []
+    for group in same_name.values():
+        videos = [f for f in group if is_video(f)]
+        photos = [f for f in group if not is_video(f)]
+        if not videos or not photos:
+            continue
+        try:
+            photo_ids = {photo: photo_content_id(photo) for photo in sorted(photos)}
+            for video in sorted(videos):
+                content_id = video_content_id(video)
+                match = next((p for p, i in photo_ids.items() if i and i == content_id and p not in pairs), None)
+                if match:
+                    pairs[match] = video
+        except Exception as e:
+            print(f"Could not check for a Live Photo: {', '.join(group)}: {e}")
+            for photo in photos:
+                pairs.pop(photo, None)
+            unchecked += group
+    return pairs, unchecked
+
+
+def live_photo_timestamp(photo: MediaTimestamp, video: MediaTimestamp) -> MediaTimestamp:
+    """The photo's date, unless only the video has a date in its metadata."""
+    if photo.source != SOURCE_METADATA and video.source == SOURCE_METADATA:
+        return video
+    return photo
+
+
+# --- Naming and renaming ------------------------------------------------------
+
 ACTION_RENAME = 'rename'
 ACTION_SKIP = 'skip'
 ACTION_MOVE = 'move'
@@ -332,6 +426,18 @@ class PlannedRename:
     new: str = ''
     duplicate_of: str | None = None  # an identical file that has, or will get, the same date name
     action: str = ACTION_RENAME
+    # The video half of a Live Photo. It always gets the same name and action as the photo.
+    video: str | None = None
+    new_video: str = ''
+
+    def files(self) -> list[str]:
+        return [self.old] + ([self.video] if self.video else [])
+
+    def label(self, root: str) -> str:
+        return os.path.relpath(self.old, root) + (f" + {os.path.splitext(self.video)[1]}" if self.video else "")
+
+    def new_label(self) -> str:
+        return os.path.basename(self.new) + (f" + {os.path.splitext(self.new_video)[1]}" if self.video else "")
 
 
 @functools.cache
@@ -355,74 +461,121 @@ def numbered_name(base: str, ext: str, n: int) -> str:
     return f"{base}{ext}" if n == 0 else f"{base}_{n}{ext}"
 
 
-def plan_renames(entries: list[tuple[str, MediaTimestamp]]) -> list[PlannedRename]:
+def plan_renames(entries: list[tuple[str, MediaTimestamp]], live_photos: dict[str, str]) -> list[PlannedRename]:
     """Pick every file's final name before anything is renamed, so the preview is exact.
 
     Files are numbered in the order they were taken (fractions of a second included),
     so burst photos get _1, _2... in order. When two files have the same time, the one
     with the shorter name comes first: IMG_1.JPG is the original, IMG_1 copy.JPG the copy.
+
+    A photo and a video only ever share a name when they are a Live Photo.
     """
-    plans = [PlannedRename(old, timestamp) for old, timestamp in
-             sorted(entries, key=lambda e: (e[1].value, len(os.path.basename(e[0])), e[0]))]
+    plans = [PlannedRename(old, timestamp, video=live_photos.get(old)) for old, timestamp in
+             sorted(entries, key=lambda e: (e[1].value, e[0] not in live_photos, len(os.path.basename(e[0])), e[0]))]
 
     # For each folder: lowercased file name -> the file that has it now, or will get it.
     # Lowercased because macOS and Windows treat IMG.JPG and img.jpg as the same name.
     names_by_folder: dict[str, dict[str, str]] = {}
+    # For each folder: names (without extension) used by photos, and by videos
+    photo_stems: dict[str, set[str]] = {}
+    video_stems: dict[str, set[str]] = {}
+
+    def add_stem(folder: str, name: str):
+        stem, ext = os.path.splitext(name.lower())
+        if is_supported(ext):
+            (video_stems if is_video(name) else photo_stems)[folder].add(stem)
 
     for plan in plans:
         folder = os.path.dirname(plan.old)
         if folder not in names_by_folder:
-            names_by_folder[folder] = {n.lower(): os.path.join(folder, n) for n in os.listdir(folder or '.')}
+            names = os.listdir(folder or '.')
+            names_by_folder[folder] = {n.lower(): os.path.join(folder, n) for n in names}
+            photo_stems[folder], video_stems[folder] = set(), set()
+            for name in names:
+                if not is_companion_file(name):
+                    add_stem(folder, name)
         taken = names_by_folder[folder]
 
         base = timestamp_to_filename(plan.timestamp.value)
-        ext = get_filetype(plan.old)
+        files = plan.files()
         n = 0
         while True:
-            name = numbered_name(base, ext, n)
-            holder = taken.get(name.lower())
-            if holder is None or holder == plan.old:
+            stem = numbered_name(base, '', n)
+            names = [stem + get_filetype(f) for f in files]
+            holders = [taken.get(name.lower()) for name in names]
+            if holders == files:
+                break  # already has the right name
+            in_use = any(holders)
+            if plan.video:
+                in_use = in_use or stem in photo_stems[folder] or stem in video_stems[folder]
+            else:
+                in_use = in_use or stem in (photo_stems if is_video(plan.old) else video_stems)[folder]
+            if not in_use:
                 break
-            if plan.duplicate_of is None and same_content(holder, plan.old):
-                plan.duplicate_of = holder
+            # A Live Photo is only a duplicate if both its photo and its video are
+            if plan.duplicate_of is None and all(h and same_content(h, f) for h, f in zip(holders, files)):
+                plan.duplicate_of = holders[0]
             n += 1
-        plan.new = os.path.join(folder, name)
-        taken[name.lower()] = plan.old
+
+        plan.new = os.path.join(folder, names[0])
+        if plan.video:
+            plan.new_video = os.path.join(folder, names[1])
+        for name, file in zip(names, files):
+            taken[name.lower()] = file
+            add_stem(folder, name)
 
     return plans
 
 
-def free_path(folder: str, file_name: str) -> str:
-    base, ext = os.path.splitext(file_name)
+def free_paths(folder: str, files: list[str]) -> list[str]:
+    """Paths in folder for these files, with the same number added to all if any name is taken."""
+    parts = [os.path.splitext(os.path.basename(f)) for f in files]
     n = 0
-    while os.path.exists(path := os.path.join(folder, numbered_name(base, ext, n))):
+    while True:
+        paths = [os.path.join(folder, numbered_name(base, ext, n)) for base, ext in parts]
+        if not any(os.path.exists(path) for path in paths):
+            return paths
         n += 1
-    return path
+
+
+def rename_together(files: list[str], targets: list[str]):
+    """Rename all the files, or none: if one fails, the ones already renamed are put back."""
+    done = []
+    try:
+        for old, new in zip(files, targets):
+            # Never overwrite: only possible if the folder changed since the preview
+            if os.path.exists(new):
+                raise FileExistsError(f"{new} now exists")
+            os.rename(old, new)
+            done.append((old, new))
+    except BaseException:
+        for old, new in reversed(done):
+            try:
+                os.rename(new, old)
+            except OSError as e:
+                print(f"WARNING: Live Photo separated. Could not change {new} back to {old}: {e}")
+        raise
 
 
 def apply_plan(plan: PlannedRename, root: str):
-    old = os.path.relpath(plan.old, root)
+    files = plan.files()
+    label = plan.label(root)
     try:
         if plan.action == ACTION_RENAME:
-            if plan.new == plan.old:
-                return
-            # Never overwrite: only possible if the folder changed since the preview
-            if os.path.exists(plan.new):
-                print(f"Not renamed: {old}, because {os.path.relpath(plan.new, root)} now exists")
-                return
-            os.rename(plan.old, plan.new)
-            print(f"Renamed: {old} -> {os.path.relpath(plan.new, root)}")
+            rename_together(files, [plan.new] + ([plan.new_video] if plan.video else []))
+            print(f"Renamed: {label} -> {os.path.join(os.path.dirname(os.path.relpath(plan.old, root)), plan.new_label())}")
         elif plan.action == ACTION_MOVE:
             folder = os.path.join(os.path.dirname(plan.old), DUPLICATES_FOLDER)
             os.makedirs(folder, exist_ok=True)
-            target = free_path(folder, os.path.basename(plan.old))
-            os.rename(plan.old, target)
-            print(f"Moved duplicate: {old} -> {os.path.relpath(target, root)}")
+            targets = free_paths(folder, files)
+            rename_together(files, targets)
+            print(f"Moved duplicate: {label} -> {os.path.relpath(targets[0], root)}")
         elif plan.action == ACTION_DELETE:
-            os.remove(plan.old)
-            print(f"Deleted duplicate: {old}")
+            for file in files:
+                os.remove(file)
+            print(f"Deleted duplicate: {label}")
     except OSError as e:
-        print(f"Failed: {old}: {e}")
+        print(f"Failed: {label}: {e}")
 
 
 # Folders a recursive scan never goes into: renaming files inside an Apple Photos
@@ -434,6 +587,11 @@ SKIPPED_FOLDER_SUFFIXES = ('.photoslibrary',)
 def should_skip_folder(name: str) -> bool:
     return (name.startswith('.') or name.lower().endswith(SKIPPED_FOLDER_SUFFIXES)
             or name == DUPLICATES_FOLDER)
+
+
+def is_companion_file(file_path: str) -> bool:
+    """macOS "._IMG_1.JPG" files: extra info about IMG_1.JPG on network drives, not photos."""
+    return os.path.basename(file_path).startswith('._')
 
 
 def get_image_list(dir_path: str, recursive: bool = False) -> CategorizedMedia | None:
@@ -462,6 +620,9 @@ def get_image_list(dir_path: str, recursive: bool = False) -> CategorizedMedia |
             full_path = os.path.join(root, file)
             media.total.append(full_path)
 
+            if is_companion_file(file):
+                media.companion_files.append(full_path)
+                continue
             if not is_supported(get_filetype(full_path)):
                 media.unsupported_type.append(full_path)
                 continue
@@ -506,7 +667,7 @@ DUPLICATE_CHOICES = {
 def ask_about_duplicates(duplicates: list[PlannedRename], root: str):
     print(f"Found {len(duplicates)} exact duplicate(s): same content as a file that has, or will get, the same name.")
     for plan in duplicates:
-        print(f"  {os.path.relpath(plan.old, root)}  is identical to  {os.path.relpath(plan.duplicate_of, root)}")
+        print(f"  {plan.label(root)}  is identical to  {os.path.relpath(plan.duplicate_of, root)}")
     print("What should happen to the duplicates?")
     for letter, (_, text) in DUPLICATE_CHOICES.items():
         print(f"  [{letter}] {text}")
@@ -515,20 +676,20 @@ def ask_about_duplicates(duplicates: list[PlannedRename], root: str):
 
     for plan in duplicates:
         if choice == 'e':
-            letter = ask(f"{os.path.relpath(plan.old, root)}: [s]kip, [k]eep, [m]ove or [d]elete? (default s): ",
+            letter = ask(f"{plan.label(root)}: [s]kip, [k]eep, [m]ove or [d]elete? (default s): ",
                          'skmd', 's')
         else:
             letter = choice
         plan.action = DUPLICATE_CHOICES[letter][0]
 
 
-def review_and_rename(entries: list[tuple[str, MediaTimestamp]], root: str):
+def review_and_rename(entries: list[tuple[str, MediaTimestamp]], live_photos: dict[str, str], root: str):
     """Work out the new names, settle duplicates, show the preview, and rename after a yes."""
     if not entries:
         print("No files to convert")
         return
 
-    plans = plan_renames(entries)
+    plans = plan_renames(entries, live_photos)
     duplicates = [p for p in plans if p.duplicate_of]
     if duplicates:
         ask_about_duplicates(duplicates, root)
@@ -536,7 +697,7 @@ def review_and_rename(entries: list[tuple[str, MediaTimestamp]], root: str):
         # Skipped, moved and deleted duplicates free up their names, so number the rest again
         set_aside = [p for p in plans if p.action != ACTION_RENAME]
         kept = {p.old for p in plans if p.action == ACTION_RENAME}
-        plans = plan_renames([e for e in entries if e[0] in kept]) + set_aside
+        plans = plan_renames([e for e in entries if e[0] in kept], live_photos) + set_aside
 
     renames = [p for p in plans if p.action == ACTION_RENAME]
     unchanged = [p for p in renames if p.new == p.old]
@@ -547,11 +708,11 @@ def review_and_rename(entries: list[tuple[str, MediaTimestamp]], root: str):
         # Show the path from the chosen folder, so files in subfolders can be told apart
         note = f"(from {plan.timestamp.source}" + (
             f", copy of {os.path.relpath(plan.duplicate_of, root)})" if plan.duplicate_of else ")")
-        print("{:<40} -> {:<25} {}".format(os.path.relpath(plan.old, root), os.path.basename(plan.new), note))
+        print("{:<40} -> {:<25} {}".format(plan.label(root), plan.new_label(), note))
     if not renames:
         print("  (none)")
     for plan in unchanged:
-        print(f"Already named correctly: {os.path.relpath(plan.old, root)}")
+        print(f"Already named correctly: {plan.label(root)}")
 
     set_aside = [p for p in plans if p.action != ACTION_RENAME]
     if set_aside:
@@ -560,7 +721,7 @@ def review_and_rename(entries: list[tuple[str, MediaTimestamp]], root: str):
             what = {ACTION_SKIP: 'left as it is',
                     ACTION_MOVE: f'moved to {DUPLICATES_FOLDER}/',
                     ACTION_DELETE: 'DELETED permanently'}[plan.action]
-            print(f"  {os.path.relpath(plan.old, root):<40} {what}")
+            print(f"  {plan.label(root):<40} {what}")
     print('')
 
     from_mtime = [p for p in renames if p.timestamp.source == SOURCE_MTIME]
@@ -591,7 +752,8 @@ def main():
                     'The date comes from the file\'s metadata, then a date in its filename, then its '
                     'modified time. You are shown a preview and asked before anything is renamed. '
                     'Names that are already taken get _1, _2... in the order the photos were taken, and '
-                    'you are asked what to do with files that are exact duplicates.',
+                    'you are asked what to do with files that are exact duplicates. '
+                    'The photo and video of a Live Photo always get the same name.',
         epilog='Supported types: ' + ', '.join(TIMESTAMP_FUNCTIONS) + '. '
                'Examples: %(prog)s -f IMG_1234.heic | %(prog)s -d ~/Pictures/export --shift 13')
     parser.add_argument('-f', '--file', metavar='PATH', type=str,
@@ -613,8 +775,27 @@ def main():
         parser.error('--recursive only works with --directory')
 
     if args.file:
+        if is_companion_file(args.file):
+            print(f"Not a photo or video, but a macOS companion file: {args.file}")
+            return
+        # If this is half of a Live Photo, the other half has to be renamed with it
+        folder = os.path.dirname(args.file)
+        stem = os.path.splitext(os.path.basename(args.file))[0].lower()
         try:
+            same_name = [os.path.join(folder, n) for n in os.listdir(folder or '.')
+                         if os.path.splitext(n)[0].lower() == stem and is_supported(get_filetype(n))]
+            live_photos, unchecked = find_live_photos(same_name)
+            if unchecked:
+                print("Not renamed, because it could separate a Live Photo")
+                return
+            live_photos = {photo: video for photo, video in live_photos.items()
+                           if any(os.path.samefile(args.file, f) for f in (photo, video))}
             timestamp = get_timestamp_of_media(args.file, args.shift)
+            for photo, video in live_photos.items():
+                print(f"Live Photo: {os.path.basename(photo)} + {os.path.basename(video)}")
+                args.file = photo
+                timestamp = live_photo_timestamp(get_timestamp_of_media(photo, args.shift),
+                                                 get_timestamp_of_media(video, args.shift))
         except Exception as e:
             print(f"Could not read {args.file}: {e}")
             return
@@ -624,7 +805,7 @@ def main():
         print(f"Datetime is: {describe(timestamp)}")
         if timestamp.source == SOURCE_MTIME:
             print(MTIME_WARNING)
-        review_and_rename([(args.file, timestamp)], os.path.dirname(args.file) or '.')
+        review_and_rename([(args.file, timestamp)], live_photos, os.path.dirname(args.file) or '.')
 
     elif args.directory:
         # Index all of the files in the filepath
@@ -641,14 +822,21 @@ def main():
         print(f"Files to convert: {len(media_lists.files_to_convert)}")
         print(f"Unsupported filetype: {len(media_lists.unsupported_type)}")
         print(f"Already completed files: {len(media_lists.completed)}")
+        if media_lists.companion_files:
+            print(f"Ignored macOS companion files (._*): {len(media_lists.companion_files)}")
         if args.shift:
             print(f"Shifting dates from metadata by {args.shift:+g} hours")
 
-        error = []
-        entries: list[tuple[str, MediaTimestamp]] = []
+        live_photos, error = find_live_photos(media_lists.files_to_convert)
+        print(f"Live Photos (photo + video): {len(live_photos)}")
+        photo_of = {video: photo for photo, video in live_photos.items()}
 
         print("")
+        timestamps: dict[str, MediaTimestamp] = {}
+        unchecked = set(error)
         for file in media_lists.files_to_convert:
+            if file in unchecked:
+                continue
             try:
                 timestamp = get_timestamp_of_media(file, args.shift)
             except Exception as e:
@@ -657,7 +845,17 @@ def main():
             if timestamp is None:
                 error.append(file)
                 continue
-            entries.append((file, timestamp))
+            timestamps[file] = timestamp
+
+        entries: list[tuple[str, MediaTimestamp]] = []
+        for file, timestamp in timestamps.items():
+            partner = live_photos.get(file) or photo_of.get(file)
+            if partner and partner not in timestamps:
+                error.append(file)  # the other half couldn't be read, so keep them together
+            elif file in live_photos:
+                entries.append((file, live_photo_timestamp(timestamp, timestamps[partner])))
+            elif file not in photo_of:
+                entries.append((file, timestamp))
 
         print('Failed files: ')
         pprint(error)
@@ -666,7 +864,7 @@ def main():
         pprint(media_lists.unsupported_type)
         print('')
 
-        review_and_rename(entries, args.directory)
+        review_and_rename(entries, live_photos, args.directory)
 
     else:
         parser.print_help()

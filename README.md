@@ -20,6 +20,15 @@ python main.py -d path/to/folder --recursive
 
 `--recursive` (`-r`) also renames files in every subfolder. Each file stays in its own folder. Hidden folders, Apple Photos libraries (`.photoslibrary`) and `_duplicates` folders are skipped, and symlinked folders are not followed.
 
+## Live Photos
+
+iPhones export a Live Photo as a photo and a short video (`IMG_1234.HEIC` + `IMG_1234.MOV`). Both halves always get the same name, based on the photo's date, and are numbered, moved or deleted together. If one half can't be renamed, neither is.
+
+- Two files are treated as a Live Photo when they have the same name, are in the same folder, and contain the same Apple content ID. This is the ID [Immich](https://immich.app) uses to link them, and renaming doesn't change it.
+- A photo and video that share a name but not an ID are unrelated, so they get their own dates and never end up with the same name.
+- Wait until an export has finished copying before renaming it. Otherwise a photo can be renamed before its video arrives.
+- `.AAE` files (iPhone edit instructions) are not renamed.
+
 ## Name clashes and duplicates
 
 Every new name is worked out before the preview, so the preview shows exactly what will happen. Nothing is ever overwritten.
