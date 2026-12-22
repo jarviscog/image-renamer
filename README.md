@@ -42,22 +42,27 @@ Every new name is worked out before the preview, so the preview shows exactly wh
 
 Supported: jpg, jpeg, png, heic, heif, avif, webp, dng (raw), mp4, mov. The date is taken from the file's metadata, then from a date in its filename (e.g. `IMG_20230101_123045`, `PHOTO-2023-11-07-22-20-46`), then from the file's modified time. The preview shows which one was used for each file.
 
-## Finding duplicate images
+## Finding duplicate photos and videos
 
-`find_duplicates.py` lists images that are exact copies of each other, even when their names are different. It only reports them: nothing is moved, renamed or deleted. It needs no extra packages.
+`find_duplicates.py` lists photos and videos that are exact copies of each other, even when their names are different. By default it only reports them. It needs no extra packages.
 
 ```
 python find_duplicates.py -d path/to/folder
 python find_duplicates.py -d path/to/folder --recursive
+python find_duplicates.py -d path/to/folder --recursive --move
 ```
 
-- Files are compared byte for byte (SHA-256). An image that was resized, re-saved or converted to another format is not a duplicate.
-- Only files that share a size are hashed, so big folders are quick to scan.
+`--move` (`-m`) asks after the list, and only a `y` goes ahead. It then moves every copy except the likely original into a `_duplicates` folder next to that copy, so you can check them before deleting them yourself. Nothing is deleted or overwritten: a name already taken in `_duplicates` gets `_1`, `_2`... Because `_duplicates` folders are skipped, a later scan won't list the moved copies again.
+
+- Files are compared byte for byte (SHA-256). A photo or video that was resized, re-saved, trimmed or converted to another format is not a duplicate.
+- Only files that share a size are compared. Their first and last 64 KB are checked first, and only files that still match are read in full, so big folders and long videos are quick to scan, even on a network drive.
 - `--recursive` (`-r`) also finds copies across subfolders. It skips the same folders as the renamer (hidden folders, `.photoslibrary`, `_duplicates`).
 - In each set, the copy listed first is the likely original: the one with the oldest modified time, then the shortest name.
 - Hard links and symlinks are not counted as copies, because they point at the same file.
+- Hidden files are ignored, including the `._` files macOS creates next to each file on network and USB drives.
 
-Image types: jpg, jpeg, png, heic, heif, webp, dng, gif, bmp, tif, tiff.
+Photo types: jpg, jpeg, png, heic, heif, webp, dng, gif, bmp, tif, tiff.
+Video types: mp4, mov, m4v, avi, mkv, webm, 3gp, mts, m2ts, wmv.
 
 ## Time zones
 
