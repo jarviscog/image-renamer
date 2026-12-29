@@ -9,6 +9,17 @@ When exporting and backing up images from an iPhone, image filenames take the fo
   
   This is annoying for a few reasons, so I wanted to convert them to follow the Android standard.
 
+## Setup
+
+Use Python 3.10 or newer. In a virtual environment, install the renamer's dependencies and check that it starts.
+
+```
+python -m pip install -r requirements.txt
+python main.py --help
+```
+
+The standalone `find_duplicates.py` script only uses the standard library.
+
 ## Usage
 
 ```
